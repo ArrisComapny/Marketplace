@@ -34,6 +34,19 @@ class CostPrice(Base):
     )
 
 
+class CostPrice2(Base):
+    """Модель таблицы cost_price2."""
+    __tablename__ = 'cost_price2'
+
+    id = Column(Integer, Identity(), primary_key=True)
+    date = Column(Date, nullable=False)
+    vendor_code = Column(String(length=255), nullable=False)
+    cost = Column(Numeric(precision=12, scale=2), nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint('date', 'vendor_code', name='cost_price2_unique'),
+    )
+
 class SelfPurchase(Base):
     """Модель таблицы self_purchase."""
     __tablename__ = 'self_purchase'

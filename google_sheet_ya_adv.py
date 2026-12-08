@@ -172,21 +172,6 @@ ORDER BY yrs.date DESC, c.entrepreneur, yrs.advert_id, yrs.category
 write_data(worksheet=get_worksheet(sheet_name='AdvS', cols=len(df_ya_report_shelf_view.columns) + 5),
            dataframe=df_ya_report_shelf_view)
 
-df_cost_price = pd.read_sql("""
-SELECT
-    "month_date" as "Месяц",
-    "year_date" as "Год",
-    vendor_code as "Артикул",
-    cost as "Себестоимость, ₽"
-FROM cost_price
-WHERE ("month_date" > 3 AND "year_date" = 2025) OR "year_date" > 2025
-ORDER BY "year_date" DESC, "month_date" DESC, vendor_code
-""", con=engine)
-
-write_data(worksheet=get_worksheet(sheet_name='Sebes', cols=len(df_cost_price.columns) + 5),
-           dataframe=df_cost_price)
-
-
 df_ya_orders2 = pd.read_sql("""
 SELECT
     yo.order_date AS "Дата заказа",
