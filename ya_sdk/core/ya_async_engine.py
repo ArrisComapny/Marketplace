@@ -51,6 +51,7 @@ class YandexAsyncEngine:
                             raise ClientError
                         if response.status != 200:
                             logger.info(f"Получен ответ от {url} ({response.status})")
+                            logger.error(f"Текст ошибки: {(await response.text())[:1000]}")
                             logger.error(f"Попытка повторного запроса. Осталось попыток: {retry - 1}")
                             await asyncio.sleep(60)
                             retry -= 1
@@ -77,6 +78,7 @@ class YandexAsyncEngine:
                             raise ClientError
                         if response.status != 200:
                             logger.info(f"Получен ответ от {url} ({response.status})")
+                            logger.error(f"Текст ошибки: {(await response.text())[:1000]}")
                             logger.error(f"Попытка повторного запроса. Осталось попыток: {retry - 1}")
                             await asyncio.sleep(60)
                             retry -= 1
