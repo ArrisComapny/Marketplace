@@ -5,7 +5,7 @@ import datetime
 import pandas as pd
 
 from psycopg2.extras import execute_values
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from oauth2client.service_account import ServiceAccountCredentials
 
 from config import DB_URL
@@ -98,11 +98,36 @@ def get_values() -> list:
     return [dict(zip(column, row)) for row in entry]
 
 
+def insert_new_vendor_codes(engine) -> None:
+    """Добавляет в ip_vendor_code новые артикулы с МП (group='new'), как делал cost_price_old."""
+    sql = text("""
+        INSERT INTO public.ip_vendor_code
+            (vendor_code, "group")
+        SELECT
+            lower(vc.vendor_code), 'new'
+        FROM vendor_code vc
+        WHERE vc.vendor_code NOT LIKE '%---%'
+        ON CONFLICT (vendor_code) DO NOTHING
+        RETURNING vendor_code
+    """)
+
+    with engine.begin() as conn:
+        logger.info('Вставляю новые артикулы в ip_vendor_code')
+        new_codes = [row[0] for row in conn.execute(sql)]
+
+    if new_codes:
+        logger.info(f'Добавлено новых артикулов: {len(new_codes)}: {", ".join(new_codes)}')
+    else:
+        logger.info('Новых артикулов нет')
+
+
 def cost_price():
     values = get_values()
 
     logger.info('Подключаюсь к БД')
     engine = create_engine(DB_URL)
+
+    insert_new_vendor_codes(engine)
 
     if values:
         sql = """
