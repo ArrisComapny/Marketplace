@@ -1,4 +1,5 @@
 import os
+import sys
 import gspread
 import logging
 import datetime
@@ -182,12 +183,22 @@ def write_google_costs(sheet_name: str, query: str, spreadsheet_name: str = COST
 
         logger.info('Очищаю от старых данных')
         worksheet.clear()
+        # resize вместо insert_rows: лист всегда ровно по размеру данных и не разрастается
+        worksheet.resize(rows=len(data_to_insert) + 1, cols=len(headers))
         logger.info(f'Записываю {len(data_to_insert)} строк в лист {sheet_name}')
-        worksheet.insert_row(headers, 1)
-        worksheet.insert_rows(data_to_insert, 2, value_input_option='USER_ENTERED')
+        worksheet.update(values=[headers] + data_to_insert, range_name='A1',
+                         value_input_option='USER_ENTERED')
 
         logger.info('Применяю стили')
-        all_requests = [
+        # addBanding падает, если полосатая разметка уже есть (clear() её не убирает) — сносим старую
+        meta = spreadsheet.fetch_sheet_metadata({'fields': 'sheets(properties.sheetId,bandedRanges.bandedRangeId)'})
+        old_bandings = [
+            {"deleteBanding": {"bandedRangeId": br['bandedRangeId']}}
+            for sheet in meta.get('sheets', [])
+            if sheet['properties']['sheetId'] == worksheet.id
+            for br in sheet.get('bandedRanges', [])
+        ]
+        all_requests = old_bandings + [
             {"repeatCell": {"range": {"sheetId": worksheet.id,
                                       "startRowIndex": 0,
                                       "endRowIndex": 1,
@@ -245,6 +256,7 @@ def write_google_costs(sheet_name: str, query: str, spreadsheet_name: str = COST
         logger.info(f'Лист {sheet_name} успешно записан')
     except Exception as e:
         logger.error(f'Ошибка при записи листа {sheet_name}: {e}')
+        raise
 
 
 def write_google_sebes():
@@ -277,10 +289,12 @@ def write_google_real_cost():
 
 
 if __name__ == '__main__':
-    try:
-        cost_price()
-        write_google_accounting_cost()
-        write_google_real_cost()
-        write_google_sebes()
-    except Exception as e:
-        logger.error(str(e))
+    failed = False
+    for step in (cost_price, write_google_accounting_cost, write_google_real_cost, write_google_sebes):
+        try:
+            step()
+        except Exception as e:
+            logger.error(f'{step.__name__}: {e}')
+            failed = True
+    if failed:
+        sys.exit(1)
