@@ -183,6 +183,12 @@ def write_google_costs(sheet_name: str, query: str, spreadsheet_name: str = COST
 
         logger.info('Очищаю от старых данных')
         worksheet.clear()
+        # сбрасываем заморозку строк: resize не может сделать лист меньше замороженной области
+        spreadsheet.batch_update({"requests": [
+            {"updateSheetProperties": {"properties": {"sheetId": worksheet.id,
+                                                      "gridProperties": {"frozenRowCount": 0}},
+                                       "fields": "gridProperties.frozenRowCount"}},
+        ]})
         # resize вместо insert_rows: лист всегда ровно по размеру данных и не разрастается
         worksheet.resize(rows=len(data_to_insert) + 1, cols=len(headers))
         logger.info(f'Записываю {len(data_to_insert)} строк в лист {sheet_name}')
