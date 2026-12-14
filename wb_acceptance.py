@@ -110,6 +110,11 @@ async def main_wb_acceptance(retries: int = 6) -> None:
                                      to_date=to_date.date().isoformat())
             except ClientError as e:
                 logger.error(f'{e}')
+            except Exception as e:
+                # ошибка одного кабинета не должна останавливать сбор по остальным
+                logger.error(f'{client.name_company}: {e}')
+            # лимит WB на создание аналитических отчётов — ~1 запрос в минуту
+            await asyncio.sleep(61)
     except OperationalError:
         logger.error(f'Не доступна база данных. Осталось попыток подключения: {retries - 1}')
         if retries > 0:
