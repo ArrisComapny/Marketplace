@@ -30,7 +30,7 @@ class WBAsyncEngine:
                     if params:
                         params = {k: v for k, v in params.items() if v is not None}
                     async with session.get(url, json=json, params=params, proxy=self.proxy_url, ssl=False,
-                                           timeout=180) as response:
+                                           timeout=aiohttp.ClientTimeout(total=180, sock_connect=60)) as response:
                         if response.status == 404:
                             detail = await response.json()
                             raise ClientError(detail.get('detail', 'Отсутствует ответ'))
@@ -61,7 +61,7 @@ class WBAsyncEngine:
             while retry != 0:
                 try:
                     async with session.post(url, json=json, params=params, proxy=self.proxy_url, ssl=False,
-                                            timeout=240) as response:
+                                            timeout=aiohttp.ClientTimeout(total=240, sock_connect=60)) as response:
                         if response.status in [404, 403, 401]:
                             raise ClientError
                         if response.status == 204:
