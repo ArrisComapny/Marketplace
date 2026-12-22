@@ -47,6 +47,17 @@ TAB_COLOR_COPY_SHEET = {"red": 1, "green": 1, "blue": 0}
 BORDER_STYLE = {"style": "SOLID", "width": 1, "color": {"red": 0, "green": 0, "blue": 0}}
 COLOR_SECTION_TOTALS = {"red": 0.80, "green": 0.90, "blue": 1.00}  # пастельно-синий — секции Рынок/Китай
 
+# Задержка выплат с маркетплейсов, в днях. Используется для расчёта дебиторки
+# в формуле Капитал в работе (S). Разные МП платят с разной задержкой.
+PAYMENT_DELAYS_DAYS = {
+    'WB':     35,
+    'YANDEX': 35,
+    'МВИДЕО': 35,
+    'MVIDEO': 35,
+    'OZON':    7,
+}
+DEFAULT_PAYMENT_DELAY_DAYS = 30
+
 
 def column_to_letter(column: int):
     letters = []
@@ -1380,6 +1391,18 @@ def update_week_sheet(db_conn: DbConnection):
             return 0
         return stock_start_map.get((client_id, vendor), 0)
 
+    def _dub_receivables(comps: dict | None, mp: str) -> float:
+        """Дебиторка дубля = (Выручка − удержания МП) × delay / 7.
+        delay зависит от маркетплейса (PAYMENT_DELAYS_DAYS)."""
+        if not comps:
+            return 0.0
+        mp_fees = (comps['commission'] + comps['acquiring'] + comps['logistics']
+                   + comps['storage'] + comps['advertising'] + comps['other'])
+        net_transfer = comps['sale'] - mp_fees
+        delay = PAYMENT_DELAYS_DAYS.get((mp or '').strip().upper(),
+                                        DEFAULT_PAYMENT_DELAY_DAYS)
+        return net_transfer * delay / 7
+
     def _compute_dub_rows_data(related: list[str]) -> list[dict]:
         """Собираем список дублей (vendor, client_id) с данными. Отфильтровываем пустые."""
         out: list[dict] = []
@@ -1397,12 +1420,15 @@ def update_week_sheet(db_conn: DbConnection):
                             and not qty_v and not (comment_v or '').strip())
                 if is_empty:
                     continue
+                comps = components_for_vendor(vendor, client_id)
                 out.append({
                     'vendor': vendor, 'client_id': client_id, 'mp': mp, 'shop': shop,
                     'fbo_qty': fbo_qty, 'yest_qty': yest_qty, 'week_qty': week_qty,
                     'days_v': days_v, 'qty_v': qty_v, 'comment_v': comment_v,
-                    'comps': components_for_vendor(vendor, client_id),
+                    'comps': comps,
                     'stock_start': stock_start_for_dub(vendor, client_id),
+                    # Дебиторка с учётом MP-специфичной задержки.
+                    'receivables': _dub_receivables(comps, mp),
                 })
         return out
 
@@ -1430,13 +1456,13 @@ def update_week_sheet(db_conn: DbConnection):
     block_stock_now: dict[str, int] = {}
     block_week_orders: dict[str, int] = {}
     block_quantities: dict[str, float] = {}      # для cost/unit (нужно для GMROI)
-    block_mp_fees: dict[str, float] = {}         # удержания МП (комиссия+эквайринг+лог.+хран.+реклама+прочее)
-    block_transit_qty: dict[str, int] = {}       # кол-во в пути (из Шаблона C)
+    block_receivables: dict[str, float] = {}     # сумма дубльских дебиторок (MP-специфичный D)
+    block_transit_qty: dict[str, int] = {}       # кол-во в пути (из Шаблона E)
     for main_vendor, _related, dubs in prebuilt:
         rev = prof = cost = 0.0
         orders = 0
         quantities = 0.0
-        mp_fees = 0.0
+        receivables = 0.0
         for d in dubs:
             c = d['comps']
             if c:
@@ -1444,16 +1470,14 @@ def update_week_sheet(db_conn: DbConnection):
                 prof += c['profit']
                 cost += c['cost']
                 quantities += c['quantities']
-                # Удержания МП = комиссия + эквайринг + логистика + хранение + реклама + прочее
-                mp_fees += (c['commission'] + c['acquiring'] + c['logistics']
-                            + c['storage'] + c['advertising'] + c['other'])
             orders += d['week_qty']
+            receivables += d['receivables']  # уже с MP-специфичной задержкой
         block_revenue[main_vendor] = rev
         block_profit[main_vendor] = prof
         block_cost[main_vendor] = cost
         block_week_orders[main_vendor] = orders
         block_quantities[main_vendor] = quantities
-        block_mp_fees[main_vendor] = mp_fees
+        block_receivables[main_vendor] = receivables
         # Итого = FBO + FBS + Приёмка (ровно то, что считается в F на листе).
         block_stock_now[main_vendor] = int(to_today_fbo.get(main_vendor, 0)
                                            + to_today_fbs.get(main_vendor, 0)
@@ -1474,24 +1498,32 @@ def update_week_sheet(db_conn: DbConnection):
     prebuilt_mains = [t[0] for t in prebuilt]
     block_rev_classes = _classify_pareto([(mv, block_revenue[mv]) for mv in prebuilt_mains])
 
-    # GMROI блока = profit / капитал_в_работе. Формула точно повторяет S на листе:
-    #   сток × себес/ед   = (F + max(0, AA)) / 2 × (R/AB)
-    #   дебиторка (30 дн) = (Q - mp_fees) × 30/7
-    #   в пути × себес/ед = transit_qty × (R/AB)
-    # Где F=block_stock_now (из 'ТО сегодня'), AA=stock_start (из 'ТО -7'),
-    # R=block_cost, AB=block_quantities, Q=block_revenue.
+    # GMROI блока = profit / капитал_в_работе. Повторяет формулу S на листе:
+    #   main S = main_stock_cap + СУММ(дубль S) + main_transit_cap
+    # где дубль S = dub_stock_cap + dub_receivables (с MP-специфичной задержкой).
+    def _dub_capital(d: dict) -> float:
+        c = d['comps']
+        if not c:
+            return 0.0
+        q = c['quantities']
+        if q <= 0:
+            return d['receivables']  # без продаж сток_cap=0, остаётся только дебиторка
+        dub_cost_per_unit = c['cost'] / q
+        avg_stock_dub = (d['fbo_qty'] + d['stock_start']) / 2
+        return avg_stock_dub * dub_cost_per_unit + d['receivables']
+
+    # Сумма S по дублям для каждого мейна.
+    block_dub_s_sum: dict[str, float] = {}
+    for main_vendor, _related, dubs in prebuilt:
+        block_dub_s_sum[main_vendor] = sum(_dub_capital(d) for d in dubs)
+
     def _block_capital(mv: str) -> float:
         qty = block_quantities.get(mv, 0)
         cost_per_unit = block_cost[mv] / qty if qty > 0 else 0
-        stock_start = max(0.0, to_minus7_stock.get(mv, 0))  # как МАКС(0;...) в stock_start_main_formula
-        avg_stock = (block_stock_now[mv] + stock_start) / 2
-        stock_cap = avg_stock * cost_per_unit
-        # Дебиторка: без max(0,...) — формула S на листе не защищает её от отрицательных
-        # (если удержания МП > выручки, дебиторка отрицательная → капитал меньше).
-        # Для точного совпадения с S сортировка должна учитывать то же.
-        receivables = (block_revenue[mv] - block_mp_fees[mv]) * 30 / 7
+        stock_start = max(0.0, to_minus7_stock.get(mv, 0))
+        main_stock_cap = (block_stock_now[mv] + stock_start) / 2 * cost_per_unit
         transit_cap = block_transit_qty[mv] * cost_per_unit
-        return stock_cap + receivables + transit_cap
+        return main_stock_cap + block_dub_s_sum[mv] + transit_cap
 
     block_gmroi = {mv: (block_profit[mv] / _block_capital(mv)
                         if _block_capital(mv) > 0 else 0)
@@ -1574,23 +1606,32 @@ def update_week_sheet(db_conn: DbConnection):
         r = row_idx
         return f"=СУММЕСЛИ('Шаблон'!A:A;B{r};'Шаблон'!E:E)"
 
-    def stock_value_formula(row_idx: int) -> str:
+    def stock_value_formula(row_idx: int,
+                            dub_range: tuple[int, int] | None = None) -> str:
         """Капитал в работе (S):
-            сток × себес/ед + дебиторка (30 дн) + товары в пути × себес/ед.
+            сток × себес/ед + "середина" + в пути × себес/ед.
 
-        стоимость стока = (F+AA)/2 × (R/AB)  — средний сток × средний себес за ед.
-        дебиторка       = (Q-T-U-V-W-X-Y) × 30/7  — чистый трансфер МП в "воздухе"
-                                                     (выручка − удержания МП)
-        товары в пути   = G × (R/AB)  — G = кол-во в пути (transit_formula из Шаблона)
+        стоимость стока = (F+AA)/2 × (R/AB)
+        середина:
+            — на дубле: (Q-T-U-V-W-X-Y) × D/7, где D=7 если Ozon (ЛЕВСИМВ A), иначе 35.
+                        Это дебиторка самого дубля с его MP-задержкой.
+            — на мейне: СУММ(S{first_dub}:S{last_dub}) — сумма дубльских S целиком.
+        товары в пути   = G × (R/AB)
 
-        Удержания МП: T=Комиссия, U=Эквайринг, V=Логистика, W=Хранение, X=Реклама,
-        Y=Прочее. Налог (Z) платится самостоятельно, в дебиторку не входит.
-
-        F=Итого, AA=Сток на начало, R=Себес, Q=Выручка, AB=Кол-во продаж, G=В пути."""
+        dub_range — (first_dub, last_dub). Если None — строка дубля (self).
+                    Если задан — строка мейна, собираем СУММ S по дублям."""
         r = row_idx
-        transfer = f'(Q{r}-T{r}-U{r}-V{r}-W{r}-X{r}-Y{r})'
+        if dub_range is None:
+            # Дубль: дебиторка по IF Ozon→7 иначе 35
+            delay = f'ЕСЛИ(ЛЕВСИМВ(A{r};4)="OZON";7;35)'
+            middle = (f'ЕСЛИОШИБКА((Q{r}-T{r}-U{r}-V{r}-W{r}-X{r}-Y{r})'
+                      f'*{delay}/7;0)')
+        else:
+            # Мейн: сумма S всех дублей блока
+            fd, ld = dub_range
+            middle = f'СУММ(S{fd}:S{ld})'
         return (f'=ЕСЛИОШИБКА((F{r}+AA{r})/2*(R{r}/AB{r});0)'
-                f'+ЕСЛИОШИБКА({transfer}*30/7;0)'
+                f'+{middle}'
                 f'+ЕСЛИОШИБКА(G{r}*(R{r}/AB{r});0)')
 
     def margin_formula(row_idx: int) -> str:
@@ -1826,7 +1867,7 @@ def update_week_sheet(db_conn: DbConnection):
             gmroi_month_formula(agg_row),              # P = GMROI месяц
             col_sum("Q"),                              # Q = Выручка
             col_sum("R"),                              # R = Себес
-            stock_value_formula(agg_row),              # S = Капитал в работе (helper)
+            stock_value_formula(agg_row, (first_dub, last_dub)),  # S = Капитал в работе (мейн: СУММ(S дублей))
             col_sum("T"),                              # T = Комиссия
             col_sum("U"),                              # U = Эквайринг
             col_sum("V"),                              # V = Логистика
@@ -1865,7 +1906,7 @@ def update_week_sheet(db_conn: DbConnection):
                 gmroi_month_formula(row_idx),              # P
                 comps[0],                                  # Q = Выручка
                 comps[1],                                  # R = Себес
-                stock_value_formula(row_idx),              # S = Капитал в работе
+                stock_value_formula(row_idx),  # S = Капитал в работе (дубль: IF по MP)
                 *comps[2:],                                # T..Z = 7 остальных компонентов
                 d['stock_start'],                          # AA = Сток на начало
                 quantities_cell(d['comps']),               # AB = Кол-во продаж
