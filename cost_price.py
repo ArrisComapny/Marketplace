@@ -292,6 +292,14 @@ def write_google_real_cost():
               "WHERE date >= CURRENT_DATE - INTERVAL '90 days' "
               "ORDER BY date DESC, vendor_code",
     )
+    # статичный срез за 30 дней: его тянут IMPORTRANGE из других книг,
+    # формульный FILTER в источнике они грузят нестабильно
+    write_google_costs(
+        sheet_name='Косты2 Реальные 30',
+        query="SELECT date, vendor_code, cost FROM cost_price2_view_mat "
+              "WHERE date >= CURRENT_DATE - INTERVAL '30 days' AND date < CURRENT_DATE "
+              "ORDER BY date DESC, vendor_code",
+    )
 
 
 if __name__ == '__main__':
