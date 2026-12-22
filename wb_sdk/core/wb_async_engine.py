@@ -61,7 +61,7 @@ class WBAsyncEngine:
             while retry != 0:
                 try:
                     async with session.post(url, json=json, params=params, proxy=self.proxy_url, ssl=False,
-                                            timeout=aiohttp.ClientTimeout(total=240, sock_connect=60)) as response:
+                                            timeout=aiohttp.ClientTimeout(total=600, sock_connect=60)) as response:
                         if response.status in [404, 403, 401]:
                             raise ClientError
                         if response.status == 204:
