@@ -11,6 +11,16 @@ from oauth2client.service_account import ServiceAccountCredentials
 
 from config import DB_URL
 
+# TCP keepalive: сеть между серверами рвёт "молчащие" соединения во время
+# долгих запросов (БД пишет "connection to client lost", клиент получает
+# "server closed the connection unexpectedly" или виснет навечно)
+KEEPALIVE_ARGS = {
+    "keepalives": 1,
+    "keepalives_idle": 30,
+    "keepalives_interval": 10,
+    "keepalives_count": 5,
+}
+
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)-8s %(message)s')
 logger = logging.getLogger(__name__)
 
@@ -126,7 +136,7 @@ def cost_price():
     values = get_values()
 
     logger.info('Подключаюсь к БД')
-    engine = create_engine(DB_URL)
+    engine = create_engine(DB_URL, connect_args=KEEPALIVE_ARGS)
 
     insert_new_vendor_codes(engine)
 
@@ -156,7 +166,7 @@ def cost_price():
 
 def write_google_costs(sheet_name: str, query: str, spreadsheet_name: str = COSTS_SPREADSHEET_NAME):
     """Выгружает себесы из БД в лист Google-таблицы: Дата, Артикул, Кост."""
-    engine = create_engine(DB_URL)
+    engine = create_engine(DB_URL, connect_args=KEEPALIVE_ARGS)
 
     headers = ['Дата', 'Артикул', 'Кост']
 

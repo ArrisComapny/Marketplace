@@ -48,7 +48,17 @@ def retry_on_exception(retries=3, delay=10):
 
 class DbConnection:
     def __init__(self, echo: bool = False) -> None:
-        self.engine = create_engine(url=DB_URL, echo=echo, pool_pre_ping=True, isolation_level="AUTOCOMMIT")
+        # TCP keepalive: сеть между серверами рвёт "молчащие" соединения во время
+        # долгих запросов (БД пишет "connection to client lost", клиент виснет навечно)
+        self.engine = create_engine(
+            url=DB_URL, echo=echo, pool_pre_ping=True, isolation_level="AUTOCOMMIT",
+            connect_args={
+                "keepalives": 1,
+                "keepalives_idle": 30,
+                "keepalives_interval": 10,
+                "keepalives_count": 5,
+            },
+        )
         self.session = Session(self.engine)
 
     @retry_on_exception()
