@@ -40,20 +40,38 @@ async def get_accruals(api_user: OzonApi, date: str) -> list[FinanceAccrual]:
     return accruals
 
 
-async def get_quantities(api_user: OzonApi, posting_numbers: list[str]) -> dict:
-    """{(posting_number, sku): quantity} из accrual/postings (в by-day количества нет)."""
-    quantities = {}
+async def get_posting_details(api_user: OzonApi, posting_numbers: list[str]) -> dict:
+    """Детали из accrual/postings (в by-day их нет или они уже за вычетом скидок Ozon):
+    {(posting_number, sku, accrual_date): {'quantity', 'commission', 'seller_price'}}.
+
+    commission — строка type 69 «Вознаграждение за продажу»: полная комиссия
+    по прайс-листу ДО вычета бонусов/скидок Ozon (при возврате приходит плюсом).
+    seller_price — цена за единицу из той же строки.
+    Ключ включает дату, потому что по одному отправлению продажа и возврат
+    приходят отдельными начислениями в разные дни.
+    """
+    details = {}
     posting_numbers = sorted(set(posting_numbers))
     for start in range(0, len(posting_numbers), POSTINGS_CHUNK):
         answer = await api_user.get_finance_accrual_postings(posting_numbers=posting_numbers[start:start + POSTINGS_CHUNK])
         for posting in answer.posting_accruals:
             for line in posting.accruals:
-                key = (posting.posting_number, str(line.sku))
-                # приоритет строке «Вознаграждение за продажу», иначе любая строка с количеством
-                if line.type_id == SALE_COMMISSION_TYPE_ID or key not in quantities:
+                key = (posting.posting_number, str(line.sku), line.accrual_date)
+                detail = details.setdefault(key, {'quantity': None, 'sale': None, 'return': None})
+                if line.type_id == SALE_COMMISSION_TYPE_ID:
+                    # продажа и возврат могут прийти одним днём: у продажи комиссия
+                    # удерживается (минус), у возврата — возвращается (плюс); не смешиваем
+                    side = 'return' if _f(line.accrued) > 0 else 'sale'
+                    bucket = detail[side] or {'commission': 0.0, 'seller_price': None, 'quantity': None}
+                    bucket['commission'] = round(bucket['commission'] + _f(line.accrued), 2)
+                    if line.seller_price is not None:
+                        bucket['seller_price'] = _f(line.seller_price)
                     if line.quantity:
-                        quantities[key] = line.quantity
-    return quantities
+                        bucket['quantity'] = line.quantity
+                    detail[side] = bucket
+                elif detail['quantity'] is None and line.quantity:
+                    detail['quantity'] = line.quantity
+    return details
 
 
 async def add_oz_main_entry(db_conn: OzDbConnection, client_id: str, api_key: str, date_now: datetime) -> None:
@@ -89,24 +107,40 @@ async def add_oz_main_entry(db_conn: OzDbConnection, client_id: str, api_key: st
             if product.commission:
                 sales.append((accrual, product))
 
-    quantities = await get_quantities(api_user, [accrual.unit_number for accrual, _ in sales])
+    details = await get_posting_details(api_user, [accrual.unit_number for accrual, _ in sales])
 
     for accrual, product in sales:
         posting_number = accrual.unit_number
         delivery_schema = (accrual.posting.delivery_schema or '').upper()   # Fbo -> FBO
         sku = str(product.sku)
 
-        sale = _f(product.commission.sale_amount)
-        commission = _f(product.commission.commission)
-        bonus = round(_f(product.commission.bonus) + _f(product.commission.coinvestment), 2)
+        sale_amount = _f(product.commission.sale_amount)      # реализовано на сумму (деньги покупателя + соинвест)
+        comm_net = _f(product.commission.commission)          # итоговая комиссия (уже за вычетом скидок Ozon)
+        bonus_points = _f(product.commission.bonus)           # начислено баллов за скидки
+        coinvestment = _f(product.commission.coinvestment)    # соинвест (программа партнёров)
 
         # Отмена/возврат приходит отдельным начислением с отрицательной суммой продажи
-        type_of_transaction = 'delivered' if sale >= 0 else 'cancelled'
-        quantity = quantities.get((posting_number, sku), 1)
+        type_of_transaction = 'delivered' if sale_amount >= 0 else 'cancelled'
 
+        detail = details.get((posting_number, sku, (accrual.date or accrual_date.isoformat())[:10]), {})
+        bucket = detail.get('sale' if type_of_transaction == 'delivered' else 'return') or {}
+        # Полная комиссия по прайс-листу, до вычета бонусов (type 69; при возврате — плюсом)
+        commission = bucket.get('commission') or 0.0
+        # Итоговая цена продажи за единицу: в ней уже сидят и комиссия, и бонусы;
+        # выплата за товар = sale + commission (bonus справочный, второй раз не прибавлять)
+        seller_price = bucket.get('seller_price') or _f(product.commission.seller_price)
+        if not seller_price:
+            # вывод из by-day: реализовано + бонусы + итоговая комиссия − полная комиссия
+            seller_price = round(sale_amount + bonus_points + comm_net - commission, 2)
+
+        quantity = bucket.get('quantity') or detail.get('quantity') or 1
+
+        sale = seller_price if type_of_transaction == 'delivered' else -abs(seller_price)
+        # Бонусы = вся компенсация Ozon (баллы за скидки + соинвест + скидка за счёт
+        # комиссии) = цена продажи минус живые деньги покупателя
+        bonus = round(sale * quantity - (sale_amount - coinvestment), 2)
         # sale и bonus — за единицу товара, commission — общая (так исторически заполнена таблица)
         if quantity > 1:
-            sale = round(sale / quantity, 2)
             bonus = round(bonus / quantity, 2)
         if type_of_transaction == 'cancelled':
             quantity = -quantity
