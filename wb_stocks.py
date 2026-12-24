@@ -47,6 +47,8 @@ async def load_cards_maps(api_user: WBApi) -> tuple[dict, dict]:
 WAREHOUSE_RENAME = {
     "Новосемейкино": "Самара (Новосемейкино)",
     "Склад СПБ Шушары Московское": "СПБ Шушары",
+    # С 22.12.2026 метод отдаёт «Склад WB» вместо прежнего «Склад WB РФ»
+    "Склад WB": "Склад WB РФ",
 }
 
 
@@ -75,7 +77,8 @@ async def get_stocks(db_conn: WBDbConnection, client_id: str, api_key: str) -> N
             api_key (str): API KEY кабинета.
     """
     list_stocks = []
-    check_list = []
+    # (nmId, chrtId, склад) -> [остаток, в пути к клиенту, в пути от клиента]
+    totals: dict[tuple, list[int]] = {}
 
     # Инициализация API-клиента WB
     api_user = WBApi(api_key=api_key)
@@ -96,29 +99,34 @@ async def get_stocks(db_conn: WBDbConnection, client_id: str, api_key: str) -> N
         for item in items:
             if item.quantity or item.inWayToClient or item.inWayFromClient:
                 warehouse = normalize_warehouse(item.warehouseName)   # 'Сарапул WB' -> 'Сарапул'
-                key = (item.nmId, item.chrtId, warehouse)
-                if key in check_list:
-                    continue
-                vendor_code, subject = nm_map.get(item.nmId, ('', ''))
-                if not vendor_code:                                  # фолбэк: карточки кабинета из БД
-                    vendor_code = card_map.get(str(item.nmId), '')
-                list_stocks.append(DataWBStock(date=datetime.today().date(),
-                                               client_id=client_id,
-                                               sku=str(item.nmId),
-                                               vendor_code=vendor_code or '',
-                                               size=chrt_map.get(item.chrtId) or '',
-                                               category='',
-                                               subject=subject or '',
-                                               warehouse=warehouse,
-                                               quantity_warehouse=item.quantity,
-                                               quantity_to_client=item.inWayToClient,
-                                               quantity_from_client=item.inWayFromClient))
-                check_list.append(key)
+                # Метод отдаёт несколько строк одного товара с одинаковым именем
+                # склада (обезличенные склады, напр. «Склад WB») — суммируем их,
+                # а не пропускаем как дубли.
+                tot = totals.setdefault((item.nmId, item.chrtId, warehouse), [0, 0, 0])
+                tot[0] += item.quantity or 0
+                tot[1] += item.inWayToClient or 0
+                tot[2] += item.inWayFromClient or 0
 
         if len(items) < limit:
             break
         offset += limit
         await asyncio.sleep(20)   # держим лимит 1 запрос / 20 сек
+
+    for (nm, chrt, warehouse), (qty, to_client, from_client) in totals.items():
+        vendor_code, subject = nm_map.get(nm, ('', ''))
+        if not vendor_code:                                          # фолбэк: карточки кабинета из БД
+            vendor_code = card_map.get(str(nm), '')
+        list_stocks.append(DataWBStock(date=datetime.today().date(),
+                                       client_id=client_id,
+                                       sku=str(nm),
+                                       vendor_code=vendor_code or '',
+                                       size=chrt_map.get(chrt) or '',
+                                       category='',
+                                       subject=subject or '',
+                                       warehouse=warehouse,
+                                       quantity_warehouse=qty,
+                                       quantity_to_client=to_client,
+                                       quantity_from_client=from_client))
 
     logger.info(f"Количсетво строк: {len(list_stocks)}")
     db_conn.add_wb_stock_entry(list_stocks=list_stocks)
